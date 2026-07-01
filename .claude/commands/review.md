@@ -1,0 +1,1 @@
+Run a full weekly review following the Weekly Review Protocol in CLAUDE.md. Walk me through each step conversationally using the tone defined in the Voice & Tone section. Don't dump raw data; narrate, summarise, and ask for decisions.

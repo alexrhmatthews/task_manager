@@ -1,0 +1,1 @@
+Process my Taskwarrior inbox. First run `~/scripts/process-phone-inbox.sh` to pull any phone captures, then follow the Inbox Processing Protocol in CLAUDE.md. Use the tone defined in the Voice & Tone section.

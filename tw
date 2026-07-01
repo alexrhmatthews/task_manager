@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""
+tw — the single interface an AI agent uses to drive this task system.
+
+Goal: ONE short command per operation, terse output, all the Taskwarrior /
+jq / loop work hidden. Agents should use `tw` instead of raw `task` so each
+action is fast, low-token, and safe.
+
+Read commands (run immediately):
+    tw show [filter...]            compact list: id  [ctx]  description  (proj)
+    tw count [filter...]           number of matching pending tasks
+    tw proposal                    print what is currently staged
+
+Mutations are STAGED into a proposal, shown in the proposal window, then
+applied together on commit. Each `propose` call adds to the current batch.
+
+    tw propose delete <filter...>
+    tw propose move <to_context> <filter...>
+    tw propose due <YYYY-MM-DD|none> <filter...>
+    tw propose priority <H|M|L|none> <filter...>
+    tw propose project <name|none> <filter...>
+    tw propose tag <+tag|-tag>... <filter...>
+    tw propose add "<description>" [+tag...] [project:x] [due:YYYY-MM-DD] [priority:H|M|L]
+    tw propose note "<one-line summary>"
+
+    tw proposal           show staged changes (terse)
+    tw cancel             discard the staged proposal
+    tw commit             apply all staged changes, then clear
+
+A filter is any Taskwarrior filter (IDs, +tags, attrs). It is resolved to
+UUIDs immediately, so staged deletes/edits are stable even as IDs renumber.
+"""
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import kanban_server as K  # reuse run_task/export/highlight/proposal helpers
+
+CONTEXTS = K.CONTEXTS
+PROP = K.PROPOSAL_FILE
+HILITE_COLORS = {"delete": "red", "move": "amber", "due": "blue",
+                 "priority": "blue", "project": "purple", "tag": "blue",
+                 "add": "green"}
+
+
+def out(msg=""):
+    if msg:
+        print(msg)
+
+
+def resolve(filter_terms):
+    """Filter -> list of pending task dicts."""
+    if not filter_terms:
+        return []
+    return K.export(["status:pending", *filter_terms])
+
+
+def load_prop():
+    return K.read_proposal() or {"ops": [], "note": ""}
+
+
+def save_prop(p):
+    PROP.write_text(json.dumps(p))
+    refresh_highlight(p)
+
+
+def refresh_highlight(p):
+    """Ring the affected cards on the main board in a colour by dominant op."""
+    uuids = [o["uuid"] for o in p["ops"] if o.get("uuid")]
+    if not uuids:
+        K.clear_highlight()
+        return
+    # colour: use the first op's action colour
+    color = HILITE_COLORS.get(p["ops"][0]["action"], "red")
+    label = p.get("note") or f"{len(p['ops'])} proposed change(s)"
+    K.write_highlight(color, label, uuids)
+
+
+# --- staging ---------------------------------------------------------------
+
+def first_ctx(t):
+    for c in CONTEXTS:
+        if c in (t.get("tags") or []):
+            return c
+    return ""
+
+
+def propose_delete(filter_terms):
+    tasks = resolve(filter_terms)
+    if not tasks:
+        out("no matching tasks"); return
+    p = load_prop()
+    for t in tasks:
+        p["ops"].append({"action": "delete", "uuid": t["uuid"],
+                         "desc": t.get("description", ""), "ctx": first_ctx(t)})
+    save_prop(p)
+    out(f"staged {len(tasks)}× delete  ·  see proposal window")
+
+
+def propose_move(to_ctx, filter_terms):
+    if to_ctx not in CONTEXTS:
+        out(f"bad context: {to_ctx}"); return
+    tasks = resolve(filter_terms)
+    if not tasks:
+        out("no matching tasks"); return
+    p = load_prop()
+    for t in tasks:
+        p["ops"].append({"action": "move", "uuid": t["uuid"],
+                         "desc": t.get("description", ""),
+                         "from": first_ctx(t), "to": to_ctx})
+    save_prop(p)
+    out(f"staged {len(tasks)}× move → {to_ctx}  ·  see proposal window")
+
+
+def _fmt_due(raw):
+    return raw[:8][:4] + "-" + raw[:8][4:6] + "-" + raw[:8][6:8] if raw else ""
+
+
+def propose_attr(action, value, filter_terms):
+    tasks = resolve(filter_terms)
+    if not tasks:
+        out("no matching tasks"); return
+    value = "" if value == "none" else value
+    if action == "due" and value and not re.match(r"^\d{4}-\d{2}-\d{2}$", value):
+        out("bad date (use YYYY-MM-DD or none)"); return
+    if action == "priority" and value not in ("", "L", "M", "H"):
+        out("bad priority (L|M|H|none)"); return
+    p = load_prop()
+    for t in tasks:
+        if action == "due":
+            frm = _fmt_due(t.get("due", ""))
+        elif action == "priority":
+            frm = t.get("priority", "")
+        else:
+            frm = t.get("project", "")
+        p["ops"].append({"action": action, "uuid": t["uuid"],
+                         "desc": t.get("description", ""),
+                         "from": frm, "to": value})
+    save_prop(p)
+    out(f"staged {len(tasks)}× {action} → {value or '(cleared)'}  ·  see proposal window")
+
+
+def propose_tag(tokens, filter_terms):
+    add = [x[1:] for x in tokens if x.startswith("+")]
+    rem = [x[1:] for x in tokens if x.startswith("-")]
+    tasks = resolve(filter_terms)
+    if not tasks:
+        out("no matching tasks"); return
+    p = load_prop()
+    for t in tasks:
+        p["ops"].append({"action": "tag", "uuid": t["uuid"],
+                         "desc": t.get("description", ""),
+                         "add": add, "remove": rem})
+    save_prop(p)
+    out(f"staged {len(tasks)}× tag (+{','.join(add)} -{','.join(rem)})  ·  see proposal window")
+
+
+def propose_add(args):
+    """args: description first, then optional +tag / project:x / due:date / priority:X"""
+    desc_parts, tags, project, due, pri = [], [], "", "", ""
+    for a in args:
+        if a.startswith("+"):
+            tags.append(a[1:])
+        elif a.startswith("project:"):
+            project = a.split(":", 1)[1]
+        elif a.startswith("due:"):
+            due = a.split(":", 1)[1]
+        elif a.startswith("priority:"):
+            pri = a.split(":", 1)[1]
+        else:
+            desc_parts.append(a)
+    desc = " ".join(desc_parts).strip()
+    if not desc:
+        out("add needs a description"); return
+    p = load_prop()
+    p["ops"].append({"action": "add", "desc": desc, "tags": tags,
+                     "project": project, "due": due, "priority": pri})
+    save_prop(p)
+    out(f"staged add: {desc[:50]}  ·  see proposal window")
+
+
+def propose_note(text):
+    p = load_prop()
+    p["note"] = text
+    save_prop(p)
+    out("note set")
+
+
+# --- commit ----------------------------------------------------------------
+
+def commit():
+    p = K.read_proposal()
+    if not p or not p["ops"]:
+        out("nothing staged"); return
+    counts = {}
+    for o in p["ops"]:
+        a = o["action"]
+        if a == "delete":
+            K.run_task([o["uuid"], "delete"])
+        elif a == "add":
+            args = ["add", o["desc"]]
+            for tg in o.get("tags", []):
+                args.append(f"+{tg}")
+            if o.get("project"):
+                args.append(f"project:{o['project']}")
+            if o.get("due"):
+                args.append(f"due:{o['due']}")
+            if o.get("priority"):
+                args.append(f"priority:{o['priority']}")
+            K.run_task(args)
+        elif a == "move":
+            args = [o["uuid"], "modify"]
+            for tg in K.task_tags(o["uuid"]):
+                if tg in CONTEXTS:
+                    args.append(f"-{tg}")
+            args.append(f"+{o['to']}")
+            K.run_task(args)
+        elif a in ("due", "priority", "project"):
+            K.run_task([o["uuid"], "modify", f"{a}:{o['to']}"])
+        elif a == "tag":
+            args = [o["uuid"], "modify"]
+            for tg in o.get("add", []):
+                args.append(f"+{tg}")
+            for tg in o.get("remove", []):
+                args.append(f"-{tg}")
+            K.run_task(args)
+        counts[a] = counts.get(a, 0) + 1
+    cancel(silent=True)
+    summary = ", ".join(f"{n} {a}" for a, n in counts.items())
+    out(f"committed: {summary}")
+
+
+def cancel(silent=False):
+    if PROP.exists():
+        PROP.unlink()
+    K.clear_highlight()
+    if not silent:
+        out("proposal cleared")
+
+
+# --- reads -----------------------------------------------------------------
+
+def show(filter_terms):
+    tasks = K.export(["status:pending", *filter_terms]) if filter_terms \
+        else K.export(["status:pending"])
+    for t in tasks:
+        ctx = first_ctx(t) or "-"
+        proj = f"  ({t['project']})" if t.get("project") else ""
+        due = f"  due:{_fmt_due(t.get('due',''))}" if t.get("due") else ""
+        out(f"{t.get('id','·'):>4}  [{ctx}]  {t.get('description','')[:62]}{proj}{due}")
+    out(f"— {len(tasks)} task(s)")
+
+
+def show_proposal():
+    p = K.read_proposal()
+    if not p or not p["ops"]:
+        out("nothing staged"); return
+    for o in p["ops"]:
+        a = o["action"]
+        if a == "delete":
+            out(f"  delete   {o['desc'][:60]}")
+        elif a == "add":
+            extra = " ".join(filter(None, [
+                " ".join(f"+{t}" for t in o.get("tags", [])),
+                f"project:{o['project']}" if o.get("project") else "",
+                f"due:{o['due']}" if o.get("due") else ""]))
+            out(f"  add      {o['desc'][:50]}  {extra}")
+        elif a == "move":
+            out(f"  move     {o['desc'][:46]}  {o['from'] or '-'} → {o['to']}")
+        elif a in ("due", "priority", "project"):
+            out(f"  {a:<7}  {o['desc'][:46]}  {o['from'] or '-'} → {o['to'] or '(clear)'}")
+        elif a == "tag":
+            out(f"  tag      {o['desc'][:46]}  +{','.join(o.get('add',[]))} -{','.join(o.get('remove',[]))}")
+    if p.get("note"):
+        out(f"  note: {p['note']}")
+    out(f"— {len(p['ops'])} staged")
+
+
+# --- dispatch --------------------------------------------------------------
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        out(__doc__); return
+    cmd = a[0]
+
+    if cmd == "show":
+        show(a[1:])
+    elif cmd == "count":
+        out(str(len(K.export(["status:pending", *a[1:]]) if a[1:]
+                  else K.export(["status:pending"]))))
+    elif cmd in ("proposal", "staged"):
+        show_proposal()
+    elif cmd == "cancel":
+        cancel()
+    elif cmd == "commit":
+        commit()
+    elif cmd == "propose":
+        if len(a) < 2:
+            out("propose what? delete|move|due|priority|project|tag|add|note"); return
+        sub, rest = a[1], a[2:]
+        if sub == "delete":
+            propose_delete(rest)
+        elif sub == "move":
+            propose_move(rest[0], rest[1:]) if rest else out("move needs <context> <filter>")
+        elif sub == "due":
+            propose_attr("due", rest[0], rest[1:]) if rest else out("due needs <date|none> <filter>")
+        elif sub == "priority":
+            propose_attr("priority", rest[0], rest[1:]) if rest else out("priority needs <H|M|L|none> <filter>")
+        elif sub == "project":
+            propose_attr("project", rest[0], rest[1:]) if rest else out("project needs <name|none> <filter>")
+        elif sub == "tag":
+            toks = [x for x in rest if x.startswith(("+", "-"))]
+            flt = [x for x in rest if not x.startswith(("+", "-"))]
+            propose_tag(toks, flt) if toks and flt else out("tag needs <+tag/-tag...> <filter>")
+        elif sub == "add":
+            propose_add(rest)
+        elif sub == "note":
+            propose_note(" ".join(rest))
+        else:
+            out(f"unknown propose: {sub}")
+    else:
+        out(f"unknown command: {cmd}\n{__doc__}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1 @@
+Give me a morning briefing following the Morning Brief protocol in CLAUDE.md. Check memory.md for what my priorities were set to. Keep it to a few sentences; this is a glance, not a session. Use the tone from Voice & Tone.
