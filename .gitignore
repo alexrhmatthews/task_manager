@@ -7,3 +7,11 @@ backups/
 .kanban-highlight.json
 .kanban-proposal.json
 task-board.html
+mcp-audit.log
+obsidian-staging/
+email-drafts/
+proposal-workspace.md
+morning-brief.md
+paper-radar.md
+papers.config.json
+server.log

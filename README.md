@@ -1,79 +1,92 @@
-# LifeOS Task Manager
+# LifeOS Task Manager (Trello-backed)
 
-A personal GTD (Getting Things Done) task system built on **Taskwarrior**,
-driven conversationally by **Claude Code**, with two **kanban boards** (a
-static snapshot and a live, editable web board) for visual review.
+A personal GTD task system whose source of truth is a **Trello board**, driven
+conversationally by **Claude Code** through a **custom MCP**, with a local
+**board GUI** (live board + proposal window) for visual review.
 
-This README explains the whole system and how to set it up from scratch on
-any Linux machine.
+This README explains the whole system and how to set it up from scratch. For
+day-to-day use, read `USER_GUIDE.md`.
 
 ---
 
 ## 1. What it is
 
-Three layers working together:
+Four layers:
 
-1. **Taskwarrior** — the database and CLI. All tasks live here. Nothing else
-   stores task state; the boards and Claude only ever read/write through the
-   `task` command.
-2. **Claude Code** — an AI agent that reads `CLAUDE.md` (the operating manual)
-   and runs the `task` CLI on your behalf. You talk to it in a terminal:
-   "process my inbox", "weekly review", "plan today". It never edits the
-   Taskwarrior database directly; it shells out to `task`.
-3. **Kanban boards** — `kanban.py` (a static HTML snapshot) and
-   `kanban_server.py` (a live local web app you can click, drag, type, and
-   tick things off in). Both read Taskwarrior; the live one writes back.
+1. **Trello** — the store. Every task is a Trello card. Lists are context
+   columns, labels carry tags/priority/project, the card due date is the due
+   date. Nothing else holds task state.
+2. **`trello_server.py`** — an always-on local backend. It owns *all* Trello
+   access (through `trello_client.py`, the single rate-limited path), keeps an
+   in-memory cache of the board, writes the daily backup, serves the GUI, and
+   exposes a localhost API for the MCP.
+3. **`mcp_server.py`** — a thin MCP that Claude Code drives. Its tools
+   (`show`, `count`, `digest`, `button_status`, `wait_for_button`,
+   `propose_*`, `cancel`) just forward to the
+   backend. It never touches Trello directly, so the rate-limit queue stays a
+   single chokepoint and the board stays up independent of Claude.
+4. **Claude Code or Codex** — the agent. It reads `CLAUDE.md` (the operating
+   manual) and uses the MCP tools. You talk to it: "process my inbox",
+   "weekly review".
 
-The design goal: **capture everything, see it clearly, never lose a task, and
-never act on a batch of tasks without seeing exactly which ones first.**
+Design goal: **capture everything, see it clearly, never lose a task, and never
+act on a batch of cards without seeing exactly which ones first.**
+
+```
+Claude Code ──stdio──> mcp_server.py ──localhost──> trello_server.py
+   Browser (board + /proposal) ──HTTP──────────────────┤
+                                    rate-limit queue ──HTTPS──> Trello API
+                                    backups/YYYY-MM-DD.json (each change)
+```
 
 ---
 
 ## 2. Prerequisites
 
-- Linux (tested on Ubuntu 22.04, X11). macOS works for Taskwarrior + boards;
-  the browser-open helper assumes a desktop session.
-- **Taskwarrior 2.6.x** (`task`)
-- **Python 3.10+** (standard library only — no pip packages needed)
-- A web browser
-- **Claude Code** (optional but central to the workflow) —
-  https://claude.com/claude-code
+- Linux/macOS with a desktop browser
+- **Python 3.10+**
+- `pip install -r requirements.txt` (`requests`, `mcp`)
+- A **Trello account** and an API key + token (see setup below)
+- **Claude Code** — https://claude.com/claude-code
 
-> ⚠️ **Taskwarrior tag names must not contain hyphens.** A hyphen is parsed as
-> the `-tag` (remove) operator, so `+admin-personal` does NOT create a tag — it
-> silently overwrites the task description. This whole system uses **underscores**
-> in multi-word tags (`admin_personal`, `low_energy`, …). Keep it that way.
+> ⚠️ Contexts use **underscores**, never hyphens (`admin_personal`,
+> `low_energy`), kept consistent across the whole taxonomy.
 
 ---
 
-## 3. Installation (from scratch)
+## 3. Setup from scratch
 
 ```bash
-# 1. Install Taskwarrior + Python
-#    Debian/Ubuntu:
-sudo apt install taskwarrior python3
-#    Arch:   sudo pacman -S task python
-#    Fedora: sudo dnf install task python3
-
-# 2. Get this directory onto the machine (clone or copy), then cd into it
 cd ~/Documents/LifeOS/Task_manager
-
-# 3. Configure Taskwarrior with the GTD taxonomy (reports, contexts, urgency).
-#    Safe to re-run; only appends if not already present.
-bash setup-taskwarrior.sh
-
-# 4. (Optional) import existing tasks from a Trello export — see section 6.
-
-# 5. Start the live board (leave this terminal open):
-python3 kanban_server.py
-#    -> opens http://127.0.0.1:8787 in your browser
+pip install -r requirements.txt
 ```
 
-`kanban_server.py` defines a `color` UDA in Taskwarrior on first run (used for
-manual card colours) and seeds the Done-column marker. Nothing else to set up.
+**Get Trello credentials:**
 
-If you use Claude Code, run it from this directory so it picks up `CLAUDE.md`
-and the slash-commands in `.claude/commands/`.
+1. Go to https://trello.com/power-ups/admin and create a Power-Up (any name) to
+   get an **API key**.
+2. On that page, use the "Token" link to generate a **token** authorizing your
+   account (read + write).
+3. Find your **board id**: open the board in the browser; the id is the code in
+   the URL `trello.com/b/<BOARD_ID>/...` (the short link works too).
+
+**Configure:**
+
+```bash
+cp config.example.json config.json
+# edit config.json: api_key, token, board_id, (optional) port
+```
+
+`config.json` is gitignored (it holds secrets). Start the backend:
+
+```bash
+python3 trello_server.py          # http://127.0.0.1:8787  (+ /proposal)
+```
+
+Run Claude Code from this directory; it picks up `.mcp.json` and launches the
+`trello-tasks` MCP automatically. For Codex voice reviews, run
+`./codex-voice.sh morning` from this directory. The backend must be running for
+the tools to work.
 
 ---
 
@@ -81,227 +94,185 @@ and the slash-commands in `.claude/commands/`.
 
 | File | Purpose |
 |------|---------|
-| `CLAUDE.md` | The operating manual Claude reads. Voice/tone, the GTD taxonomy, and every protocol (inbox, weekly review, plan, morning, board, data-handling rules). **The source of truth for behaviour.** |
-| `setup-taskwarrior.sh` | One-time Taskwarrior config: custom reports (`inbox`, `wait`, `someday`, `tickler`, `review`), urgency coefficients, contexts, colours. |
-| `kanban.py` | Static HTML board. Renders a snapshot to `task-board.html` and opens it. Accepts a Taskwarrior filter so you can snapshot any subset. |
-| `kanban_server.py` | Live, editable web board (the one you actually work in). Serves a local app that writes changes back to Taskwarrior. Also serves the **proposal window** (`/proposal`) and the real-time highlight channel, and owns the Done-column marker. |
-| `tw` | **The agent interface.** A single command-line tool the AI agent drives for every task operation (`tw show`, `tw propose ...`, `tw commit`). Hides all the Taskwarrior/jq/loop work so each action is one fast, low-token command. |
-| `trello-import.py` | Converts a Trello JSON export into `task add` commands. Edit its `LIST_MAP` to map your Trello lists to tags. |
-| `import-tasks.sh` | A generated import script (output of a past `trello-import.py` run). One-off historical artifact. |
-| `.claude/commands/*.md` | Claude Code slash-commands: `/inbox`, `/review`, `/plan`, `/morning`, `/cleanup`. Thin wrappers that invoke the protocols in `CLAUDE.md`. |
-| `memory.md` | Long-lived project notes Claude maintains (term dates, weekly-review history, priorities). |
-| `.kanban-done-since` | State file: timestamp the Done column counts completions from. Managed by `--clear-done`. |
-| `.kanban-highlight.json` | State file: the current set of cards Claude has highlighted as a proposal. Managed by `--highlight` / `--clear-highlight`. |
-| `task-board.html` | Generated output of `kanban.py` (git-ignorable). |
+| `CLAUDE.md` | The operating manual Claude reads. Voice/tone, GTD taxonomy, protocols, tool access. **Source of truth for behaviour.** |
+| `USER_GUIDE.md` | Alex-facing guide: what to open, what to say, which command to use, and how GUI approval works. |
+| `trello_client.py` | The only code that talks to the Trello REST API. Single rate-limit queue (paced ~8/s, 429 backoff), read/write split, board-scoping guard. |
+| `trello_server.py` | Always-on backend: board cache, GUI (live board + proposal window), localhost MCP API, daily backup writer, audit log, `--clear-done`. |
+| `board_pages.py` | HTML pages served by the backend: board, proposals, notes, and email drafts. |
+| `mcp_server.py` | Thin MCP (FastMCP, stdio) exposing the task tools; forwards to the backend. |
+| `gtd_map.py` | Single source of truth for the Trello↔GTD mapping (contexts↔lists, labels↔tags/priority/project). |
+| `trello_bulk_import.py` | Standalone loader: reads a big Trello JSON export and re-creates it on a target board. Requires `--board`; has `--dry-run`. |
+| `config.example.json` | Template for `config.json` (your keys). |
+| `.mcp.json` | Registers the MCP with Claude Code. |
+| `legacy/` | The old Taskwarrior-based files, kept for reference until this is verified. |
+| `memory.md` | Long-lived project notes Claude maintains. |
+
+State/output (all gitignored): `backups/YYYY-MM-DD.json`, `mcp-audit.log`,
+`.kanban-proposal.json`, `.kanban-highlight.json`, `.kanban-done-since`,
+`obsidian-staging/`, `email-drafts/`.
 
 ---
 
 ## 5. The taxonomy (GTD)
 
-Full detail is in `CLAUDE.md`; the essentials:
+Full detail in `CLAUDE.md`. Essentials:
 
-- **Projects** — multi-step outcomes, `project:name` (e.g. `project:grab-ne`).
-  Every project should have at least one next action.
-- **Contexts** — one primary context tag per task. Where/how/energy:
-  `+inbox +lab +analysis +read +write +understanding_phd +admin_phd
-  +admin_personal +emails +social +connections +errands +financial +sports
-  +low_energy +hmw +waiting +tickler +someday`
-- **Inbox** — `+inbox` is unclarified capture. Process it; never work it.
-- **Tickler** — `wait:<date> +tickler` hides a task until its date arrives.
-- **Someday** — `+someday`, reviewed periodically, sunk by urgency weighting.
+- **Contexts** — one primary context per card = which Trello list it's in:
+  `inbox lab analysis read write understanding_phd admin_phd admin_personal
+  emails social connections errands financial sports low_energy hmw waiting
+  tickler someday`.
+- **Projects** — a Trello label named `project:<name>` (e.g. `project:grab-ne`).
+- **Tags / priority** — Trello labels. Priority labels are recognised
+  (`priority-high/med/low`, plus loose `high/medium/low`).
+- **Done** — a Trello "Done" list. `--clear-done` archives its cards.
 
-Custom reports from `setup-taskwarrior.sh`: `task inbox`, `task wait`,
-`task someday`, `task tickler`, `task review`.
-
----
-
-## 6. Importing from Trello (optional)
-
-1. Export your Trello board as JSON (Trello: Show Menu → More → Print and
-   Export → Export as JSON).
-2. Edit `LIST_MAP` in `trello-import.py` so each Trello list name maps to the
-   right Taskwarrior tag(s)/attributes. Use **underscored** tag names.
-3. Generate and review the import script:
-   ```bash
-   python3 trello-import.py my-board.json      # writes import-tasks.sh
-   less import-tasks.sh                         # review before running
-   bash import-tasks.sh                         # execute
-   ```
-   Or `--dry-run` to just print, `--execute` to import directly.
-
-Everything imports as `+inbox` (or the mapped tag) so you can process it with
-`/inbox` afterwards.
+`gtd_map.py` maps list names ↔ contexts, so a board with emoji list names
+(`🔬 @lab`) or our created names (`🔬 Lab`) both resolve correctly. Missing
+context lists are created on demand (so an empty board bootstraps itself).
 
 ---
 
-## 7. The boards
+## 6. Bulk import from a Trello export
 
-### Static snapshot — `kanban.py`
+For loading a big board (e.g. after a cleanup, or onto a fresh debug board):
 
 ```bash
-python3 kanban.py                    # all pending, grouped by context
-python3 kanban.py --by project       # grouped by project
-python3 kanban.py +inbox             # any task filter -> just that subset
-python3 kanban.py --title "..." 12 34 56   # label + specific IDs
+python3 trello_bulk_import.py export.json --board <BOARD_ID> --dry-run   # preview
+python3 trello_bulk_import.py export.json --board <BOARD_ID>             # write
 ```
 
-Writes `task-board.html` and opens it. Read-only.
-
-### Live board — `kanban_server.py`
-
-```bash
-python3 kanban_server.py             # serves http://127.0.0.1:8787
-python3 kanban_server.py --port 9000 # alternate port
-python3 kanban_server.py --no-open   # don't auto-open a browser
-```
-
-Keep it running in its own terminal. In the browser you can:
-
-- **+ add card** at the top of every column → type a description, Enter to
-  create the task directly in Taskwarrior with that column's context tag
-- **Tick a card off** → completes it (`task done`), moves it to the Done column
-- **Click the green ✓ in Done** → un-completes it, back to its context column
-- **Drag a card** to another column → re-tags its context
-- **Click the description** → edit inline (Enter or click-away saves)
-- **Date field** → set / clear the due date
-- **Click `!`/`!!`/`!!!`** → cycle priority
-- **Ctrl/Cmd+Z** → undo the last card action (done, move, delete, edit…) via
-  Taskwarrior's undo stack. While editing text in a card it does normal text
-  undo instead.
-- **⚙ settings** → toggle "Show Claude's proposals on this board" (turn the
-  agent overlay on/off) and "Show colour swatches" (off by default; colours
-  persist via the `color` UDA)
-- **Decline a proposal** → when Claude has staged something, the banner shows
-  an ✕; click it to dismiss the proposal and clear the rings (same as
-  `tw cancel`)
-
-The board polls every 15s, so edits you make in the `task` CLI elsewhere show
-up automatically.
-
-#### Done column (your weekly accomplishments)
-
-The Done column shows everything completed **since the last manual clear** —
-not a rolling 7 days. It is never cleared automatically:
-
-```bash
-python3 kanban_server.py --clear-done
-```
-
-If you skip a week, completions keep accumulating so nothing goes unseen. This
-clear is wired into the weekly-review protocol in `CLAUDE.md`.
-
-#### Real-time proposals (the "watch Claude" workflow)
-
-When Claude is about to act on a set of tasks (especially a delete), it lights
-those cards up on your live board so you can see exactly what it means before
-confirming:
-
-```bash
-# light up a proposed set (colour + label + UUIDs or a task filter)
-python3 kanban_server.py --highlight red --label "About to delete: dupes" +inbox
-# ...you look at the board, confirm in the terminal, Claude acts, then:
-python3 kanban_server.py --clear-highlight
-```
-
-The proposed cards pulse in the chosen colour, the rest dim, and a banner shows
-the label. The board polls this channel every ~2s, so it feels live. The
-highlight is just a small JSON file (`.kanban-highlight.json`) in this folder,
-so it works no matter who launched the server.
+It refuses to write without an explicit `--board`, so it can't be aimed at the
+wrong board by accident. Cards in the source Done list are skipped.
 
 ---
 
-## 8. The agent interface (`tw`) and the proposal window
+## 7. The GUI
 
-The system is designed so the AI agent drives **one interface**, not raw
-Taskwarrior commands. This keeps every action fast and cheap (few tokens),
-and makes it safe (you see and approve changes before they happen).
+### Live board — `trello_server.py` (`/`)
 
-### `tw` — the only thing the agent runs
+Keep it running in its own terminal. In the browser you can add cards, tick
+them off (moves to Done list), drag between columns (moves the Trello list),
+edit descriptions inline, set due dates, and cycle priority. These are *your*
+direct edits and hit Trello immediately. It polls every 15s so Trello-app edits
+show up too. Un-ticking a card in Done sends it back to the list it came from
+(read from Trello's move history), not just the first column.
 
-```
-tw show [filter]              compact, terse list of tasks
-tw count [filter]             how many match
-tw propose delete <filter>
-tw propose move <context> <filter>
-tw propose due <YYYY-MM-DD|none> <filter>
-tw propose priority <H|M|L|none> <filter>
-tw propose project <name|none> <filter>
-tw propose tag <+tag/-tag>... <filter>
-tw propose add "<desc>" [+tag] [project:x] [due:date] [priority:H|M|L]
-tw propose note "<summary>"
-tw proposal                   show what's staged
-tw commit                     apply staged changes, then clear
-tw cancel                     discard staged changes
-```
+When Claude has staged a proposal, a banner appears with an **✓ Approve**
+button: click it or use your configured GUI shortcut to write the staged changes
+to Trello, or **✕** to decline. In normal use, spoken approval does not commit
+anything. You can bind approve to a key combo or a non-left mouse button in the
+settings panel (default `Ctrl+Enter`).
 
-Mutations are never applied directly. The agent stages them (`propose`),
-they show up in the proposal window, you approve in the terminal, and the
-agent runs `tw commit`. Filters are resolved to UUIDs at stage time, so a
-commit stays correct even though Taskwarrior renumbers task IDs after every
-delete.
+### Proposal window — `/proposal`
 
-### The proposal window — what you watch
+Pop this out into its own window. It shows Claude's currently staged changes as
+a before → after list, with **✓ Approve · write to Trello** and **Decline**
+buttons. Nothing here is real until you approve with the GUI button or shortcut.
+Staged cards also get a coloured ring on the main board.
 
-Open `http://127.0.0.1:8787/proposal` (pop it out into its own window). It
-shows the currently staged changes as a clear before → after list:
+It also carries two always-live extras, independent of what's staged:
 
-- **delete** — red, struck-through
-- **add** — green, with its tags/project/due
-- **move** — amber, `from → to`
-- **due / priority / project** — old → new
-- **tag** — `+added` / `-removed`
+- **Inbox total** — a `📥 Inbox · N` badge in the header, counting cards in
+  whatever list the board uses as its inbox. Inbox is detected as a concept
+  (any list whose name contains "inbox" or 📥), not a fixed name, so it works on
+  any board (`gtd_map.is_inbox_list`). Click the badge to peek at the items. The
+  same count also shows in the main board's header stats.
+- **Voice orb** — an equaliser animation that reacts while Claude is speaking in
+  voice mode. It's driven by a signal flag, not audio: your voice MCP / TTS
+  layer POSTs to `/api/voice` to toggle it. `GET /api/voice` returns the state.
 
-It polls every ~1.5s, so proposals appear live as the agent stages them.
-Nothing in this window is real until you say "go" and the agent commits.
-Meanwhile the main board (`/`) is yours for manual work; staged cards also
-get a coloured ring there.
+  ```bash
+  curl -XPOST localhost:8787/api/voice -d '{"speaking":true}'    # orb reacts
+  curl -XPOST localhost:8787/api/voice -d '{"speaking":false}'   # settles
+  curl -XPOST localhost:8787/api/voice -d '{"active":false}'     # leave voice mode
+  ```
 
-This is the core loop: **you chat to the agent in the terminal while
-watching the proposal window; the main board is for doing things by hand.**
+  `speaking:true` implies `active:true` (in voice mode) and auto-expires after a
+  few seconds, so a missed "stopped" ping can't leave the orb stuck on. When not
+  active the orb is hidden and the window looks exactly as before.
 
-## 9. The Claude Code workflow
+### Email drafts — `/emails`
 
-Run Claude Code from this directory. It reads `CLAUDE.md` and follows the
-protocols there. Common entry points (slash-commands in `.claude/commands/`):
-
-- `/morning` — quick briefing: due today, overdue, your top priority
-- `/plan` — pick 3–5 tasks for today
-- `/inbox` — process `+inbox` items into contexts/projects/tickler/someday
-- `/review` — full weekly review (inbox zero, last week, overdue, waiting,
-  tickler, someday, project health, next-week planning, clears the Done column)
-- `/cleanup` — bulk tidy: overdue, stale, orphan, duplicate, unassigned tasks
-
-Two rules baked into `CLAUDE.md` that keep the system safe:
-
-1. **Preview-before-acting.** Claude won't ask you to confirm a batch action
-   without first highlighting that exact set on the live board.
-2. **Delete by UUID, never by ID.** Taskwarrior renumbers IDs after every
-   deletion, so deleting a list of IDs is unsafe — the list slides as tasks
-   vanish. Claude resolves the set to UUIDs first, then deletes by UUID.
+Quick two-minute email actions from inbox processing or reviews are drafted into
+`email-drafts/YYYY-MM-DD-email-drafts.md`. Open `/emails` to edit and send them
+manually. Each draft has a title, recipient, and body.
 
 ---
 
-## 10. Gotchas / lessons baked in
+## 8. The agent workflow (propose → GUI approval → background write)
 
-- **No hyphens in tag names.** Use underscores. (See the warning in section 2.)
-  `setup-taskwarrior.sh` and `trello-import.py` already use underscores.
-- **Batch delete/modify by UUID, not ID.** IDs are positional and renumber.
-- **Deleted tasks are recoverable.** `task status:deleted export` lists them;
-  restore with `task <uuid> modify status:pending`.
-- **The live board must stay running** for the browser app to work. Run it in
-  its own terminal (or as a service) rather than backgrounding it ad hoc.
+The core loop:
+
+1. Claude stages changes with `propose_*` (they appear in `/proposal` and ring
+   the cards on the board).
+2. Claude tells you in one line what it proposes.
+3. You approve by clicking the **Approve** button in the GUI or using the
+   configured GUI shortcut. Spoken "yes" or "approve" is not a commit path in
+   normal use.
+4. The write happens in the background. The GUI Approve button runs the backend
+   commit path, backs the board up first, and appends to `mcp-audit.log`.
+   `cancel` / Decline discards.
+5. Agents use `button_status` and `wait_for_button` to continue immediately
+   after a GUI approval or decline event.
+
+Safety guardrails baked into the MCP/backend:
+
+- **Board scoping** — every write is pinned to the configured board and
+  verified (`idBoard`) before touching a card; there is no tool that takes a
+  raw board id.
+- **No inline writes from tools** — MCP tools only stage; GUI approval applies.
+- **Delete = archive** (recoverable) by default; hard delete needs `hard=true`.
+- **Rate limiting** — one queue paces all Trello calls; the GUI reads the cache,
+  not Trello, so polling never multiplies API traffic.
 
 ---
 
-## 11. State & config summary
+## 9. Backups
 
-| What | Where |
-|------|-------|
-| Task database | `~/.task/` (Taskwarrior default) |
-| Taskwarrior config | `~/.taskrc` (taxonomy appended by `setup-taskwarrior.sh`) |
-| `color` UDA | defined automatically by `kanban_server.py` |
-| Done-column marker | `.kanban-done-since` in this folder |
-| Highlight (board ring) | `.kanban-highlight.json` in this folder |
-| Staged proposal | `.kanban-proposal.json` in this folder |
-| Agent behaviour | `CLAUDE.md` + `.claude/commands/` |
-| Project notes | `memory.md` |
+Every change writes `backups/YYYY-MM-DD.json` (today's date), overwriting it all
+day. So each date file ends up holding that day's final board state: **one file
+per day, no scheduler.** A commit also writes the pre-commit state to that file
+first, so any commit can be reconstructed from the day's backup.
+
+Note: the store is Trello (cloud), so there's no local task database. The daily
+backup is the local copy. See `memory.md` / the vault note on the local-DB
+tradeoff if you ever want to read from it for speed.
+
+---
+
+## 10. Review cadence (skills)
+
+The GTD sessions are Claude Code skills in `.claude/commands/`, designed for
+voice mode and tiered by model so dailies are fast and cheap:
+
+- `/morning` (sonnet) — drafts the whole day (Top 3, blocks, carryover) from
+  the scripted brief and calendar, stages it to the `/plan` page for one GUI
+  approval, then writes the day plan to `11-AI-Generated/Daily Plans/`.
+- `/endday` (haiku) — shutdown: confirm what got done, stage carryover with
+  sensible defaults, write `11-AI-Generated/EOD/<date>.md`.
+- `/inbox` (haiku) — the daily filer: contexts, projects, dates on cards; info
+  items get recommended vault destinations via `propose_obsidian`. Switches
+  itself to batch rescue mode when the inbox is large or stale.
+- `/review` (main model + haiku gatherer subagents) — weekly: inbox to zero,
+  Done vs plan, next 3 weeks of deadlines (calendar = non-negotiable, Trello
+  dates = hope-tos), waiting-for follow-ups, project health and deep review,
+  then next week's top outcomes and protected deep-work blocks into
+  `11-AI-Generated/Time Blocking/<YYYY-Www>.md`.
+- `/monthly` (main model) — direction: projects audit, someday deep review,
+  areas pulse, next month's focus.
+- `/cleanup` — Trello hygiene: stale, duplicate, orphaned, overdue, and misfiled
+  cards.
+- `/plan` — quick next-action planning from the live board.
+- `/edit-skill` — safely edits command docs from Alex's feedback and logs exact
+  examples in `.claude/skill-feedback-log.md`.
+
+The skills apply the GTD two-minute rule: if something genuinely takes under two
+minutes, do it immediately instead of making more Trello work. Quick emails are
+drafted with `save_email_draft` and reviewed at `/emails`.
+
+A PreToolUse hook (`.claude/hooks/vault-guard.py`) enforces that the agent can
+read the whole Obsidian vault but write only inside `11-AI-Generated/`.
+
+Google Calendar holds appointments and hard deadlines; Trello holds todos with
+leeway. Connect the claude.ai Google Calendar connector once and the skills
+pick the calendar up automatically.

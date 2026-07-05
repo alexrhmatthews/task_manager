@@ -1,0 +1,32 @@
+{
+  "_comment": "Copy to papers.config.json and edit. Drives paper_scout.py and the paper-scout agent. Keywords are matched case-insensitively against title + abstract; title hits score double. 'must' terms are required (a paper is dropped unless it matches at least one).",
+
+  "keywords": [
+    "signal detection theory",
+    "perceptual decision making",
+    "cholinergic",
+    "acetylcholine",
+    "wagering",
+    "metacognition",
+    "confidence",
+    "drift diffusion",
+    "hierarchical bayesian",
+    "reinforcement learning"
+  ],
+
+  "must": [],
+
+  "authors": [],
+
+  "categories": ["q-bio.NC", "stat.ML", "cs.LG", "q-bio.QM", "stat.ME"],
+
+  "max_age_days": 7,
+  "max_results": 60,
+  "top_n": 8,
+  "min_score": 2,
+
+  "sources": {
+    "arxiv": true,
+    "biorxiv": true
+  }
+}

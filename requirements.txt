@@ -1,0 +1,3 @@
+# Trello-backed task system
+requests>=2.31
+mcp>=1.2          # FastMCP server SDK, used by mcp_server.py

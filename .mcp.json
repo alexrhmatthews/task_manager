@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "trello-tasks": {
+      "command": "python3",
+      "args": ["/home/alexmatthews/Documents/LifeOS/Task_manager/mcp_server.py"],
+      "env": {}
+    },
+    "zotero": {
+      "command": "uvx",
+      "args": ["zotero-mcp"],
+      "env": {
+        "ZOTERO_LOCAL": "true"
+      }
+    }
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__trello-tasks__show",
+      "mcp__trello-tasks__count",
+      "mcp__trello-tasks__digest",
+      "mcp__trello-tasks__proposal",
+      "mcp__trello-tasks__button_status",
+      "mcp__trello-tasks__wait_for_button",
+      "mcp__trello-tasks__propose_delete",
+      "mcp__trello-tasks__propose_move",
+      "mcp__trello-tasks__propose_due",
+      "mcp__trello-tasks__propose_priority",
+      "mcp__trello-tasks__propose_project",
+      "mcp__trello-tasks__propose_tag",
+      "mcp__trello-tasks__propose_add",
+      "mcp__trello-tasks__propose_edit",
+      "mcp__trello-tasks__propose_obsidian",
+      "mcp__trello-tasks__propose_note",
+      "mcp__trello-tasks__save_note",
+      "mcp__trello-tasks__save_email_draft",
+      "mcp__trello-tasks__cancel",
+      "Read(//home/alexmatthews/Documents/LifeOS/LifeOS/**)",
+      "Write(//home/alexmatthews/Documents/LifeOS/LifeOS/11-AI-Generated/**)",
+      "Edit(//home/alexmatthews/Documents/LifeOS/LifeOS/11-AI-Generated/**)",
+      "Bash(python3 paper_scout.py:*)",
+      "mcp__zotero__zotero_search_items",
+      "mcp__zotero__zotero_item_metadata",
+      "mcp__zotero__zotero_item_fulltext",
+      "mcp__zotero__zotero_advanced_search",
+      "mcp__zotero__zotero_get_collections",
+      "mcp__zotero__zotero_get_tags",
+      "Task"
+    ],
+    "deny": [
+      "mcp__trello-tasks__commit"
+    ]
+  },
+  "enabledMcpjsonServers": [
+    "trello-tasks"
+  ],
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/vault-guard.py"
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__(plugin_)?voicemode(_voicemode)?__converse",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s -m 2 -X POST http://127.0.0.1:8787/api/voice -H 'Content-Type: application/json' -d '{\"speaking\":true}' >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "mcp__(plugin_)?voicemode(_voicemode)?__converse",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s -m 2 -X POST http://127.0.0.1:8787/api/voice -H 'Content-Type: application/json' -d '{\"speaking\":false}' >/dev/null 2>&1 || true"
+          }
+        ]
+      }
+    ]
+  }
+}
